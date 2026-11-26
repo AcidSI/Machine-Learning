@@ -1,73 +1,101 @@
 """
-Flask API Server untuk Aplikasi Web Edukasi & Deteksi Kalimat Offensive (SapaSantun AI).
+Flask API Server — Integrasi Model Hybrid Bi-GRU + FastText (Komdigi).
+Mengikuti spesifikasi "Panduan Integrasi Model Hybrid Bi-GRU + FastText ke Flask":
+- Mendukung endpoint /health & /api/health
+- Mendukung endpoint /predict & /api/predict (menerima kunci JSON 'text', 'tweet', maupun 'kalimat')
+- Memuat config_dl.json, tokenizer_ofensif.pkl, model_gru_ofensif.keras, dan new_kamusalay.csv
+  satu kali di level global saat server menyala.
 """
 
 import os
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
-from dataset import EDUCATIONAL_CONTENT, OFFENSIVE_LEXICON, TRAINING_DATA
-from model import detector
+from model_handler import (
+    CONFIG,
+    MODEL,
+    TOKENIZER,
+    SLANG_DICT,
+    load_model,
+    preprocess_dan_normalisasi,
+    predict_text,
+    get_model_metadata,
+)
 
 app = Flask(__name__)
-CORS(app, resources={r"/api/*": {"origins": "*"}})
+CORS(app)  # Mengizinkan akses dari antarmuka frontend (React)
+
+# Pastikan model, tokenizer, dan kamus alay dimuat sekali di level global saat server menyala
+load_model()
 
 
 @app.route("/", methods=["GET"])
+@app.route("/health", methods=["GET"])
 @app.route("/api/health", methods=["GET"])
-def health_check():
-    """Endpoint cek status server dan model Machine Learning."""
+def health():
+    """Endpoint cek status server dan model Hybrid Bi-GRU + FastText."""
+    metadata = get_model_metadata()
     return jsonify({
         "status": "ok",
-        "service": "SapaSantun AI - Offensive Language Detector API",
+        "model": CONFIG.get("model_name", "Hybrid Bi-GRU + FastText"),
+        "service": "Komdigi - Offensive Language Detector API",
         "framework": "Flask",
-        "model_ready": detector.pipeline is not None,
-        "algorithm": detector.metrics.get("algorithm", "TF-IDF + Logistic Regression"),
-        "endpoints": [
-            "GET  /api/health",
-            "POST /api/predict",
-            "POST /api/predict-batch",
-            "GET  /api/education",
-            "GET  /api/model-info",
-            "POST /api/train-sample",
-        ],
+        "model_ready": MODEL is not None and TOKENIZER is not None,
+        "algorithm": metadata.get("algorithm", "Hybrid Bi-GRU + FastText"),
+        "model_metadata": metadata,
     })
 
 
+@app.route("/predict", methods=["POST"])
 @app.route("/api/predict", methods=["POST"])
-def predict_sentence():
+def predict():
     """
-    Mendeteksi apakah sebuah kalimat mengandung unsur offensive atau non-offensive.
-    Request JSON: { "text": "kalimat yang ingin diuji" }
+    Endpoint prediksi kalimat Ofensif (1) vs Non-Ofensif (0).
+    Menerima kunci JSON 'text', 'tweet', maupun 'kalimat' sesuai panduan.
     """
     data = request.get_json(silent=True) or {}
-    text = (data.get("text") or "").strip()
+    teks = (
+        data.get("text")
+        or data.get("tweet")
+        or data.get("kalimat")
+        or ""
+    ).strip()
 
-    if not text:
+    if not teks:
         return jsonify({
             "status": "error",
-            "message": "Mohon masukkan kalimat terlebih dahulu untuk dianalisis.",
+            "message": "Mohon masukkan kalimat terlebih dahulu pada kunci 'text', 'tweet', atau 'kalimat'.",
         }), 400
 
-    if len(text) > 1000:
+    if len(teks) > 1000:
         return jsonify({
             "status": "error",
             "message": "Kalimat terlalu panjang (maksimal 1000 karakter).",
         }), 400
 
-    result = detector.predict(text)
+    result = predict_text(teks)
+
+    # Mengembalikan format JSON sesuai Bab 6 panduan sekaligus field data untuk React frontend
     return jsonify({
+        "input": result["input"],
+        "clean_text": result["clean_text"],
+        "prediction": result["prediction"],
+        "label": result["label"],
+        "probability": result["probability"],
+        "threshold_used": result["threshold_used"],
+        "model": result["model"],
         "status": "success",
+        "is_offensive": result["is_offensive"],
+        "confidence": result["confidence"],
+        "offensive_probability": result["offensive_probability"],
+        "educational_tip": result["educational_tip"],
         "data": result,
     })
 
 
 @app.route("/api/predict-batch", methods=["POST"])
 def predict_batch():
-    """
-    Mendeteksi beberapa kalimat sekaligus.
-    Request JSON: { "texts": ["kalimat 1", "kalimat 2"] }
-    """
+    """Mendeteksi beberapa kalimat sekaligus."""
     data = request.get_json(silent=True) or {}
     texts = data.get("texts") or []
 
@@ -77,7 +105,7 @@ def predict_batch():
             "message": "Mohon kirimkan daftar kalimat pada atribut 'texts'.",
         }), 400
 
-    results = [detector.predict(str(t)) for t in texts[:25] if str(t).strip()]
+    results = [predict_text(str(t)) for t in texts[:25] if str(t).strip()]
     offensive_total = sum(1 for r in results if r.get("is_offensive"))
 
     return jsonify({
@@ -91,69 +119,13 @@ def predict_batch():
     })
 
 
-@app.route("/api/education", methods=["GET"])
-def get_education_content():
-    """Mengambil materi edukasi anak, kamus kata sopan, dan soal kuis interaktif."""
-    lexicon_items = [
-        {
-            "word": word,
-            "category": info["category"],
-            "severity": info["severity"],
-            "polite_replacement": info["polite_replacement"],
-            "explanation": info["explanation"],
-        }
-        for word, info in OFFENSIVE_LEXICON.items()
-    ]
-    return jsonify({
-        "status": "success",
-        "data": {
-            **EDUCATIONAL_CONTENT,
-            "lexicon": lexicon_items,
-        },
-    })
-
-
 @app.route("/api/model-info", methods=["GET"])
 def get_model_info():
-    """Mengambil informasi arsitektur dan metrik evaluasi model ML."""
-    all_samples = list(TRAINING_DATA) + list(detector.custom_samples)
-    sample_preview = [
-        {"text": item[0], "label": item[1], "category": item[2]}
-        for item in all_samples[:12] + all_samples[-12:]
-    ]
+    """Mengambil informasi metadata model Hybrid Bi-GRU + FastText."""
     return jsonify({
         "status": "success",
         "data": {
-            "metrics": detector.metrics,
-            "custom_samples_count": len(detector.custom_samples),
-            "sample_preview": sample_preview,
-        },
-    })
-
-
-@app.route("/api/train-sample", methods=["POST"])
-def add_training_sample():
-    """
-    Menambahkan kalimat baru ke dataset dan melatih ulang model secara instan.
-    Request JSON: { "text": "...", "label": 0 | 1, "category": "..." }
-    """
-    data = request.get_json(silent=True) or {}
-    text = (data.get("text") or "").strip()
-    label = data.get("label")
-    category = (data.get("category") or "Kontribusi Guru/Pengguna").strip()
-
-    if not text or label not in (0, 1, "0", "1"):
-        return jsonify({
-            "status": "error",
-            "message": "Kalimat ('text') dan label (0 untuk Sopan, 1 untuk Kasar) wajib diisi.",
-        }), 400
-
-    updated_metrics = detector.add_training_sample(text, int(label), category)
-    return jsonify({
-        "status": "success",
-        "message": "Contoh kalimat berhasil ditambahkan dan model ML telah dilatih ulang!",
-        "data": {
-            "metrics": updated_metrics,
+            "metrics": get_model_metadata(),
         },
     })
 
