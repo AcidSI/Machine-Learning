@@ -54,7 +54,7 @@ export function fallbackPredictClient(text) {
 
   const tokens = clean ? clean.split(" ") : [];
   const wordCount = tokens.length;
-  const thresholdUsed = wordCount < 4 ? 0.7 : 0.5;
+  const thresholdUsed = wordCount < 4 ? 0.82 : 0.55;
   const thresholdMode =
     wordCount < 4 ? "Input Pendek (< 4 kata)" : "Kalimat Utuh (≥ 4 kata)";
 
@@ -74,11 +74,11 @@ export function fallbackPredictClient(text) {
   ];
   const hitCount = tokens.filter((t) => sampleKeywords.includes(t)).length;
   const offensiveProb =
-    hitCount > 0 ? Math.min(98.16, 78.0 + hitCount * 10.08) : 14.2;
+    hitCount > 0 ? Math.min(98.16, 84.0 + hitCount * 7.08) : 14.2;
   const isOffensive = offensiveProb / 100 >= thresholdUsed;
   const nonOffensiveProb = Number((100 - offensiveProb).toFixed(2));
   const confidence = Number(
-    ((isOffensive ? offensiveProb : nonOffensiveProb) / 100).toFixed(2)
+    ((isOffensive ? offensiveProb : nonOffensiveProb) / 100).toFixed(2),
   );
 
   return {

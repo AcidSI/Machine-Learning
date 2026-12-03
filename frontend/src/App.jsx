@@ -19,16 +19,15 @@ import {
   Users,
   Lock,
 } from "lucide-react";
-import {
-  PRESET_EXAMPLES,
-  fallbackPredictClient,
-} from "./utils/localFallback";
+import { PRESET_EXAMPLES, fallbackPredictClient } from "./utils/localFallback";
 
 const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000";
 
 export default function App() {
   const [backendOnline, setBackendOnline] = useState(false);
-  const [algorithmName, setAlgorithmName] = useState("Hybrid Bi-GRU + FastText");
+  const [algorithmName, setAlgorithmName] = useState(
+    "Hybrid Bi-GRU + FastText",
+  );
   const [modelMeta, setModelMeta] = useState({
     model_name: "Hybrid Bi-GRU + FastText",
     best_model: "Hybrid Bi-GRU + FastText",
@@ -36,9 +35,9 @@ export default function App() {
     tokenizer_file: "tokenizer_ofensif.pkl",
     max_words: 15000,
     max_len: 64,
-    threshold: 0.5,
-    threshold_normal: 0.5,
-    threshold_short: 0.7,
+    threshold: 0.55,
+    threshold_normal: 0.55,
+    threshold_short: 0.82,
     short_word_limit: 4,
     test_accuracy: "88,39%",
     test_f1_score: "89,56%",
@@ -80,7 +79,7 @@ export default function App() {
 
     if (!targetText) {
       setErrorMsg(
-        "Yuk, ketik atau pilih contoh komentar media sosial terlebih dahulu untuk diperiksa!"
+        "Yuk, ketik atau pilih contoh komentar media sosial terlebih dahulu untuk diperiksa!",
       );
       return;
     }
@@ -127,7 +126,8 @@ export default function App() {
 
   const offensivePct = result?.offensive_probability ?? 0;
   const nonOffensivePct =
-    result?.non_offensive_probability ?? Number((100 - offensivePct).toFixed(1));
+    result?.non_offensive_probability ??
+    Number((100 - offensivePct).toFixed(1));
 
   return (
     <div className="min-h-screen flex flex-col bg-gradient-to-b from-blue-50/70 via-white to-sky-50/50 text-slate-800">
@@ -213,9 +213,9 @@ export default function App() {
             <p className="text-blue-100 text-sm sm:text-base leading-relaxed">
               Setiap komentar di media sosial, grup percakapan, maupun{" "}
               <em>chat game online</em> meninggalkan jejak digital. Yuk, cek
-              apakah kalimatmu sudah sopan (<strong>Non-Offensive</strong>) atau
-              mengandung unsur kasar (<strong>Offensive</strong>) menggunakan
-              model Deep Learning <strong>Bidirectional GRU</strong>!
+              apakah kalimatmu sudah sopan (<strong>Non-Ofensif</strong>) atau
+              mengandung unsur kasar (<strong>Ofensif</strong>) menggunakan
+              model Deep Learning <strong>Hybrid Bi-GRU + FastText</strong>!
             </p>
           </div>
         </section>
@@ -345,7 +345,8 @@ export default function App() {
                   </strong>
                   <p className="text-xs text-slate-600 mt-0.5">
                     Menang atau kalah adalah hal biasa. Hindari mengumpat di
-                    kolom <em>chat</em> dan tetaplah menyemangati teman satu tim.
+                    kolom <em>chat</em> dan tetaplah menyemangati teman satu
+                    tim.
                   </p>
                 </div>
               </li>
@@ -410,8 +411,8 @@ export default function App() {
                           result.risk_level === "Tinggi"
                             ? "bg-rose-600 text-white"
                             : result.risk_level === "Perlu Perhatian"
-                            ? "bg-amber-500 text-white"
-                            : "bg-emerald-600 text-white"
+                              ? "bg-amber-500 text-white"
+                              : "bg-emerald-600 text-white"
                         }`}
                       >
                         Status Etika:{" "}
@@ -452,17 +453,17 @@ export default function App() {
                     <div
                       className="h-full bg-rose-500 transition-all duration-500"
                       style={{ width: `${offensivePct}%` }}
-                      title={`Probabilitas Offensive: ${offensivePct}%`}
+                      title={`Probabilitas Ofensif: ${offensivePct}%`}
                     />
                     <div
                       className="h-full bg-emerald-500 transition-all duration-500"
                       style={{ width: `${nonOffensivePct}%` }}
-                      title={`Probabilitas Non-Offensive: ${nonOffensivePct}%`}
+                      title={`Probabilitas Non-Ofensif: ${nonOffensivePct}%`}
                     />
                   </div>
                   <div className="flex items-center justify-between text-[11px] font-semibold">
                     <span className="text-rose-700">
-                      Offensive: {offensivePct}%
+                      Ofensif: {offensivePct}%
                     </span>
                     <span className="text-emerald-700">
                       Sopan: {nonOffensivePct}%
@@ -523,7 +524,7 @@ export default function App() {
                 <span className="font-bold text-slate-700 flex items-center gap-1.5">
                   <Cpu className="w-4 h-4 text-blue-600" />
                   Detail Prediksi Model Deep Learning (
-                  {modelMeta.best_model || "GRU"}):
+                  {modelMeta.best_model || "Hybrid Bi-GRU + FastText"}):
                 </span>
                 <div className="flex flex-wrap gap-3 sm:gap-4">
                   <span>
@@ -550,7 +551,9 @@ export default function App() {
                     Threshold Aktif:{" "}
                     <strong>
                       {result.threshold ?? modelMeta.threshold ?? 0.55}
-                      {result.threshold_mode ? ` (${result.threshold_mode})` : ""}
+                      {result.threshold_mode
+                        ? ` (${result.threshold_mode})`
+                        : ""}
                     </strong>
                   </span>
                   <span>
@@ -632,7 +635,7 @@ export default function App() {
                       &ldquo;{item.text}&rdquo;
                     </p>
                     <p className="text-xs text-slate-500">
-                      Probabilitas Offensive: {item.offensive_probability}%
+                      Probabilitas Ofensif: {item.offensive_probability}%
                     </p>
                   </div>
                   <span
