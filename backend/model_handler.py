@@ -1,12 +1,16 @@
 """
 Modul Integrasi Model Hybrid Bi-GRU + FastText ke Flask (backend/model_handler.py)
-Mengikuti spesifikasi resmi "Panduan Integrasi Model Hybrid Bi-GRU + FastText ke Flask":
-1. Artefak: model_gru_ofensif.keras, tokenizer_ofensif.pkl, config_dl.json, new_kamusalay.csv
-2. Pipeline Parity: preprocess_dan_normalisasi() (kamus alay latin-1 dengan pengecualian
-   ['lu', 'lo', 'elu', 'loe', 'elo', 'luu', 'loo'], tanpa stopword removal, filter len(k) > 1)
-3. Adaptive Threshold: threshold_short (0.70) untuk < 4 kata, threshold_normal (0.50) untuk >= 4 kata
-4. Mendukung eksekusi langsung via TensorFlow/Keras 3 maupun NumPy + H5Py Native Engine
-   (agar tetap berjalan di Python 3.14 Windows yang belum memiliki wheel TensorFlow).
+Artefak utama pada backend/models/ (4 file):
+1. model_gru_ofensif.keras  -> Arsitektur Functional 'Hybrid_BiGRU_FastText'
+   (Input 64 -> Embedding 15000x300 FastText -> SpatialDropout1D -> Bi-GRU 64x2
+    -> Conv1D 64 kernel=3 padding='same' -> GlobalMaxPool + GlobalAvgPool -> Dense 32 -> Dense 1)
+2. tokenizer_ofensif.pkl    -> Keras Tokenizer (max_words=15000, oov_token='<OOV>')
+3. config_dl.json           -> Konfigurasi inferensi (max_len=64, threshold_normal=0.55,
+                               threshold_short=0.82, short_word_limit=4)
+4. new_kamusalay.csv        -> Kamus normalisasi slang Bahasa Indonesia (encoding latin-1, tanpa header)
+
+Mendukung eksekusi langsung via TensorFlow/Keras 3 maupun NumPy + H5Py Native Engine
+(agar tetap berjalan lancar di Python 3.13/3.14 Windows yang belum memiliki wheel TensorFlow).
 """
 
 import csv
@@ -27,14 +31,14 @@ BASE_DIR = Path(__file__).resolve().parent
 MODELS_DIR = BASE_DIR / "models"
 
 DEFAULT_CONFIG = {
-    "model_name": "Hybrid Bi-GRU + FastText",
+    "model_name": "Bi-GRU",
     "model_file": "model_gru_ofensif.keras",
     "tokenizer_file": "tokenizer_ofensif.pkl",
     "kamus_alay_file": "new_kamusalay.csv",
     "max_words": 15000,
     "max_len": 64,
-    "threshold_normal": 0.50,
-    "threshold_short": 0.70,
+    "threshold_normal": 0.55,
+    "threshold_short": 0.82,
     "short_word_limit": 4,
 }
 
@@ -55,16 +59,15 @@ def _resolve_artifact_path(filename: str) -> Path:
 
 
 def load_config() -> dict:
-    """Memuat konfigurasi inferensi dari config_dl.json (atau model_config.json)."""
-    for cfg_name in ("config_dl.json", "model_config.json"):
-        cfg_path = _resolve_artifact_path(cfg_name)
-        if cfg_path.exists():
-            try:
-                with open(cfg_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                    return {**DEFAULT_CONFIG, **loaded}
-            except Exception:
-                pass
+    """Memuat konfigurasi inferensi dari backend/models/config_dl.json."""
+    cfg_path = _resolve_artifact_path("config_dl.json")
+    if cfg_path.exists():
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                return {**DEFAULT_CONFIG, **loaded}
+        except Exception:
+            pass
     return dict(DEFAULT_CONFIG)
 
 
@@ -93,7 +96,7 @@ def load_kamus_alay(csv_filename: str = "new_kamusalay.csv") -> dict:
             except Exception:
                 pass
 
-    # Pengecualian wajib kata ganti informal sesuai Bab 4 poin 2 panduan
+    # Pengecualian wajib kata ganti informal sesuai panduan pipeline parity
     for kata in EXCLUDED_PRONOUNS:
         slang_dict.pop(kata, None)
 
@@ -111,10 +114,11 @@ MODEL = None
 TOKENIZER = None
 BACKEND_ENGINE = None
 DETECTED_MAX_LEN = None
+KERAS_MODEL_NAME = "Hybrid_BiGRU_FastText"
 
 
 # ---------------------------------------------------------------------------
-# FALLBACK TOKENIZER & HYBRID BI-GRU NUMPY ENGINE (UNTUK PYTHON 3.14 TANPA TF)
+# FALLBACK TOKENIZER & HYBRID BI-GRU NUMPY ENGINE (UNTUK PYTHON 3.13/3.14 TANPA TF)
 # ---------------------------------------------------------------------------
 class StandaloneKerasTokenizer:
     """
@@ -172,56 +176,62 @@ class _SafeTokenizerUnpickler(pickle.Unpickler):
         return super().find_class(module, name)
 
 
-def _inspect_keras_input_len(keras_zip_path: Path, fallback_len: int = 64) -> int:
-    """Membaca batch_shape dari InputLayer di dalam config.json file .keras."""
+def _inspect_keras_header(keras_zip_path: Path, fallback_len: int = 64) -> tuple[int, str]:
+    """
+    Membaca nama model dan batch_shape InputLayer secara cepat dari header (4 KB pertama)
+    file config.json di dalam arsip .keras tanpa memuat array initializer FastText 93 MB ke memori.
+    """
+    detected_len = fallback_len
+    model_name = "Hybrid_BiGRU_FastText"
     try:
         with zipfile.ZipFile(keras_zip_path, "r") as zf:
-            cfg = json.loads(zf.read("config.json").decode("utf-8"))
-            layers = cfg.get("config", {}).get("layers", [])
-            for layer in layers:
-                if layer.get("class_name") == "InputLayer":
-                    batch_shape = layer.get("config", {}).get("batch_shape")
-                    if batch_shape and len(batch_shape) >= 2 and batch_shape[1]:
-                        return int(batch_shape[1])
+            with zf.open("config.json") as cf:
+                head = cf.read(4096).decode("utf-8", errors="ignore")
+
+        m_name = re.search(r'"config"\s*:\s*\{\s*"name"\s*:\s*"([^"]+)"', head)
+        if m_name:
+            model_name = m_name.group(1)
+
+        m_shape = re.search(r'"batch_shape"\s*:\s*\[\s*null\s*,\s*(\d+)\s*\]', head)
+        if m_shape:
+            detected_len = int(m_shape.group(1))
     except Exception:
         pass
-    return fallback_len
+    return detected_len, model_name
 
 
 class NumpyBiGRUModel:
     """
-    Engine inferensi NumPy + H5Py untuk model .keras (mendukung baik Bi-GRU murni
-    maupun Hybrid Bi-GRU + Conv1D + FastText) apabila TensorFlow belum tersedia
-    pada Python 3.14.
+    Engine inferensi NumPy + H5Py untuk model Hybrid_BiGRU_FastText (model_gru_ofensif.keras):
+    Embedding (15000, 300) -> Bidirectional GRU (units=64, merge='concat' -> 128)
+    -> Conv1D (filters=64, kernel_size=3, padding='same', relu)
+    -> Concat(GlobalMaxPooling1D, GlobalAveragePooling1D) (128)
+    -> Dense (32, relu) -> Dense (1, sigmoid).
     """
 
     def __init__(self, keras_zip_path: Path):
         import h5py
 
-        self.input_maxlen = _inspect_keras_input_len(keras_zip_path, 64)
+        self.input_maxlen, self.name = _inspect_keras_header(keras_zip_path, 64)
 
         with zipfile.ZipFile(keras_zip_path, "r") as zf:
-            self.keras_config = json.loads(zf.read("config.json").decode("utf-8"))
             weights_bytes = zf.read("model.weights.h5")
-
-        self.name = self.keras_config.get("config", {}).get("name", "Hybrid_Bi_GRU_FastText")
 
         with h5py.File(io.BytesIO(weights_bytes), "r") as hf:
             tensors = {}
 
             def _collect(name, obj):
                 if isinstance(obj, h5py.Dataset):
-                    tensors[name] = np.array(obj)
+                    tensors[name] = np.array(obj, dtype=np.float32)
 
             hf.visititems(_collect)
 
-            # 1. Embedding Matrix (max_words, embed_dim)
+            # 1. Embedding Matrix (15000, 300)
             self.embeddings = next(
-                v for k, v in tensors.items() if v.ndim == 2 and v.shape[0] >= 5000
+                v for k, v in tensors.items() if "embedding" in k and v.ndim == 2
             )
-            embed_dim = self.embeddings.shape[1]
 
-            # 2. Cek apakah terdapat layer Conv1D (kernel 3D: (kernel_size, in_ch, filters))
+            # 2. Conv1D (kernel 3D: (3, 128, 64), bias: (64,))
             conv_kernels = [
                 (k.rsplit("/", 1)[0], v)
                 for k, v in tensors.items()
@@ -237,16 +247,16 @@ class NumpyBiGRUModel:
                 self.conv_kernel = None
                 self.conv_bias = None
 
-            # 3. Forward & Backward GRU
+            # 3. Forward & Backward GRU (vars/0: kernel, vars/1: recurrent_kernel, vars/2: bias)
             fwd_prefix = next(
                 k.rsplit("/", 1)[0]
                 for k, v in tensors.items()
-                if "forward" in k and v.ndim == 2 and v.shape[0] in (embed_dim, self.conv_kernel.shape[2] if self.conv_kernel is not None else embed_dim)
+                if "forward" in k and k.endswith("/0") and v.ndim == 2
             )
             bwd_prefix = next(
                 k.rsplit("/", 1)[0]
                 for k, v in tensors.items()
-                if "backward" in k and v.ndim == 2 and v.shape[0] in (embed_dim, self.conv_kernel.shape[2] if self.conv_kernel is not None else embed_dim)
+                if "backward" in k and k.endswith("/0") and v.ndim == 2
             )
 
             self.fwd_kernel = tensors[f"{fwd_prefix}/0"]
@@ -257,7 +267,7 @@ class NumpyBiGRUModel:
             self.bwd_rec_kernel = tensors[f"{bwd_prefix}/1"]
             self.bwd_bias = tensors[f"{bwd_prefix}/2"]
 
-            # 4. Dense hidden layer (ReLU) & Dense output layer (Sigmoid)
+            # 4. Dense hidden layer (ReLU, mis. (128, 32)) & Dense output layer (Sigmoid, (32, 1))
             d_hidden_prefix = next(
                 k.rsplit("/", 1)[0]
                 for k, v in tensors.items()
@@ -279,20 +289,18 @@ class NumpyBiGRUModel:
         return 1.0 / (1.0 + np.exp(-np.clip(x, -50.0, 50.0)))
 
     def _run_conv1d(self, x_seq):
-        """Eksekusi Conv1D (padding='same' atau 'valid' dengan aktivasi ReLU)."""
+        """Eksekusi tervektorisasi Conv1D (padding='same', strides=1, activation='relu')."""
         if self.conv_kernel is None:
             return x_seq
-        k_size, in_ch, filters = self.conv_kernel.shape
+        k_size, _in_ch, filters = self.conv_kernel.shape
         seq_len = x_seq.shape[0]
-        # Gunakan same padding jika input GRU sama panjang, atau valid
         pad_total = max(0, k_size - 1)
         pad_left = pad_total // 2
         pad_right = pad_total - pad_left
         x_pad = np.pad(x_seq, ((pad_left, pad_right), (0, 0)), mode="constant")
-        out = np.zeros((seq_len, filters), dtype=np.float32)
-        for t in range(seq_len):
-            window = x_pad[t : t + k_size]
-            out[t] = np.sum(window[:, :, None] * self.conv_kernel, axis=(0, 1)) + self.conv_bias
+        out = np.broadcast_to(self.conv_bias, (seq_len, filters)).copy()
+        for j in range(k_size):
+            out += np.dot(x_pad[j : j + seq_len], self.conv_kernel[j])
         return np.maximum(0.0, out)
 
     def _run_gru_sequence(self, x_seq, kernel, rec_kernel, bias, go_backwards=False):
@@ -301,13 +309,15 @@ class NumpyBiGRUModel:
         input_bias = bias[0] if bias.ndim == 2 else bias
         rec_bias = bias[1] if bias.ndim == 2 else np.zeros_like(input_bias)
 
+        # Precompute proyeksi input sekaligus untuk seluruh langkah waktu (lebih cepat)
+        projected_x = np.dot(x_seq, kernel) + input_bias
+
         steps = range(x_seq.shape[0] - 1, -1, -1) if go_backwards else range(x_seq.shape[0])
         h = np.zeros((units,), dtype=np.float32)
         outputs = []
 
         for t in steps:
-            xt = x_seq[t]
-            matrix_x = np.dot(xt, kernel) + input_bias
+            matrix_x = projected_x[t]
             matrix_inner = np.dot(h, rec_kernel) + rec_bias
 
             x_z, x_r, x_h = np.split(matrix_x, 3)
@@ -327,47 +337,30 @@ class NumpyBiGRUModel:
         batch = np.asarray(padded_batch, dtype=np.int32)
         probs = []
         for seq in batch:
+            # 1. Embedding Lookup (64, 300)
             x = self.embeddings[np.clip(seq, 0, self.embeddings.shape[0] - 1)]
 
-            # Jika Conv1D berada sebelum Bi-GRU
-            if self.conv_kernel is not None and self.conv_kernel.shape[1] == x.shape[1] and self.fwd_kernel.shape[0] == self.conv_kernel.shape[2]:
-                x_gru_in = self._run_conv1d(x)
-            else:
-                x_gru_in = x
-
+            # 2. Bidirectional GRU (64, 128)
             fwd_out = self._run_gru_sequence(
-                x_gru_in, self.fwd_kernel, self.fwd_rec_kernel, self.fwd_bias, go_backwards=False
+                x, self.fwd_kernel, self.fwd_rec_kernel, self.fwd_bias, go_backwards=False
             )
             bwd_out = self._run_gru_sequence(
-                x_gru_in, self.bwd_kernel, self.bwd_rec_kernel, self.bwd_bias, go_backwards=True
+                x, self.bwd_kernel, self.bwd_rec_kernel, self.bwd_bias, go_backwards=True
             )
             bi_out = np.concatenate([fwd_out, bwd_out], axis=-1)
 
-            # Jika Conv1D berada setelah Bi-GRU atau paralel
+            # 3. Conv1D setelah Bidirectional GRU (64, 64)
             if self.conv_kernel is not None and self.conv_kernel.shape[1] == bi_out.shape[1]:
-                conv_out = self._run_conv1d(bi_out)
-                max_pool = np.max(conv_out, axis=0)
-                avg_pool = np.mean(conv_out, axis=0)
+                feat_seq = self._run_conv1d(bi_out)
             else:
-                max_pool = np.max(bi_out, axis=0)
-                avg_pool = np.mean(bi_out, axis=0)
+                feat_seq = bi_out
 
+            # 4. GlobalMaxPooling1D + GlobalAveragePooling1D -> Concatenate (128,)
+            max_pool = np.max(feat_seq, axis=0)
+            avg_pool = np.mean(feat_seq, axis=0)
             concat = np.concatenate([max_pool, avg_pool], axis=-1)
-            if concat.shape[0] != self.d4_kernel.shape[0]:
-                # Penyesuaian jika model menggabungkan cabang Conv1D paralel + Bi-GRU
-                if self.conv_kernel is not None and self.conv_kernel.shape[1] == x.shape[1]:
-                    conv_branch = self._run_conv1d(x)
-                    c_max = np.max(conv_branch, axis=0)
-                    c_avg = np.mean(conv_branch, axis=0)
-                    for candidate in (
-                        np.concatenate([max_pool, avg_pool, c_max], axis=-1),
-                        np.concatenate([max_pool, c_max], axis=-1),
-                        np.concatenate([max_pool, avg_pool, c_max, c_avg], axis=-1),
-                    ):
-                        if candidate.shape[0] == self.d4_kernel.shape[0]:
-                            concat = candidate
-                            break
 
+            # 5. Dense(32, relu) -> Dense(1, sigmoid)
             d4 = np.maximum(0.0, np.dot(concat, self.d4_kernel) + self.d4_bias)
             d5 = self._sigmoid(np.dot(d4, self.d5_kernel) + self.d5_bias)
             probs.append(d5)
@@ -377,7 +370,7 @@ class NumpyBiGRUModel:
 def pad_sequences_compat(sequences, maxlen: int = 64, padding: str = "post", truncating: str = "post"):
     """
     Fungsi pad_sequences yang kompatibel dengan tensorflow.keras.preprocessing.sequence.pad_sequences
-    (default panduan: maxlen=64, padding='post', truncating='post').
+    (maxlen=64, padding='post', truncating='post').
     """
     padded = np.zeros((len(sequences), maxlen), dtype=np.int32)
     for i, seq in enumerate(sequences):
@@ -399,13 +392,16 @@ def load_model():
     Memuat config_dl.json, tokenizer_ofensif.pkl, model_gru_ofensif.keras,
     dan new_kamusalay.csv sekali di level global saat server menyala.
     """
-    global MODEL, TOKENIZER, BACKEND_ENGINE, CONFIG, MODEL_CONFIG, SLANG_DICT, DETECTED_MAX_LEN
+    global MODEL, TOKENIZER, BACKEND_ENGINE, CONFIG, MODEL_CONFIG
+    global MODEL_PATH, TOKENIZER_PATH, SLANG_DICT, DETECTED_MAX_LEN, KERAS_MODEL_NAME
 
     if MODEL is not None and TOKENIZER is not None:
         return MODEL, TOKENIZER
 
     CONFIG = load_config()
     MODEL_CONFIG = CONFIG
+    MODEL_PATH = _resolve_artifact_path(CONFIG.get("model_file", "model_gru_ofensif.keras"))
+    TOKENIZER_PATH = _resolve_artifact_path(CONFIG.get("tokenizer_file", "tokenizer_ofensif.pkl"))
     SLANG_DICT = load_kamus_alay(CONFIG.get("kamus_alay_file", "new_kamusalay.csv"))
 
     if not MODEL_PATH.exists():
@@ -415,11 +411,11 @@ def load_model():
         raise FileNotFoundError(f"File tokenizer tidak ditemukan di: {TOKENIZER_PATH}")
 
     cfg_maxlen = int(CONFIG.get("max_len", 64))
-    DETECTED_MAX_LEN = _inspect_keras_input_len(MODEL_PATH, cfg_maxlen)
+    DETECTED_MAX_LEN, KERAS_MODEL_NAME = _inspect_keras_header(MODEL_PATH, cfg_maxlen)
 
     has_tf = importlib.util.find_spec("tensorflow") is not None
 
-    # 1. Muat Tokenizer (.pkl) menggunakan pickle.load sesuai panduan
+    # 1. Muat Tokenizer (.pkl)
     if has_tf:
         try:
             with open(TOKENIZER_PATH, "rb") as f:
@@ -434,7 +430,7 @@ def load_model():
         with open(TOKENIZER_PATH, "rb") as f:
             TOKENIZER = _SafeTokenizerUnpickler(f).load()
 
-    # 2. Muat Model (.keras) dengan compile=False sesuai panduan
+    # 2. Muat Model (.keras) dengan compile=False
     if has_tf:
         try:
             import tensorflow as tf
@@ -452,7 +448,7 @@ def load_model():
 
 
 # ---------------------------------------------------------------------------
-# 3. ATURAN WAJIB PREPROCESSING (PIPELINE PARITY BAB 4 & BAB 5 PANDUAN)
+# 3. ATURAN WAJIB PREPROCESSING (PIPELINE PARITY)
 # ---------------------------------------------------------------------------
 def preprocess_dan_normalisasi(teks: str) -> str:
     """
@@ -482,13 +478,13 @@ preprocess_text = preprocess_dan_normalisasi
 
 def get_dynamic_threshold(word_count: int) -> tuple[float, str]:
     """
-    Menentukan ambang batas probabilitas adaptif sesuai Bab 3 & Bab 6 panduan:
-    - threshold_short (0.70): khusus untuk input pendek (kurang dari 4 kata, word_count < short_word_limit)
-    - threshold_normal (0.50): standar untuk kalimat utuh (4 kata atau lebih, word_count >= short_word_limit)
+    Menentukan ambang batas probabilitas adaptif sesuai config_dl.json:
+    - threshold_short (0.82): khusus untuk input pendek (kurang dari short_word_limit=4 kata)
+    - threshold_normal (0.55): standar untuk kalimat utuh (4 kata atau lebih)
     """
     short_limit = int(CONFIG.get("short_word_limit", 4))
-    t_short = float(CONFIG.get("threshold_short", 0.70))
-    t_normal = float(CONFIG.get("threshold_normal", 0.50))
+    t_short = float(CONFIG.get("threshold_short", 0.82))
+    t_normal = float(CONFIG.get("threshold_normal", 0.55))
 
     if word_count < short_limit:
         return t_short, f"Input Pendek (< {short_limit} kata)"
@@ -500,17 +496,21 @@ def get_dynamic_threshold(word_count: int) -> tuple[float, str]:
 # ---------------------------------------------------------------------------
 def predict_text(text: str) -> dict:
     """
-    Menjalankan alur prediksi Hybrid Bi-GRU + FastText sesuai panduan:
+    Menjalankan alur prediksi Hybrid Bi-GRU + FastText:
     1. preprocess_dan_normalisasi(teks)
     2. TOKENIZER.texts_to_sequences([clean_text])
     3. pad_sequences(..., maxlen=64, padding='post', truncating='post')
-    4. MODEL.predict() -> probabilitas & penentuan label dengan adaptive threshold
+    4. MODEL.predict() -> probabilitas & penentuan label dengan adaptive threshold dari config_dl.json
     """
     model, tokenizer = load_model()
 
-    # Gunakan panjang input model .keras agar kompatibel dengan file 50 maupun 64
     max_len = int(DETECTED_MAX_LEN or CONFIG.get("max_len", 64))
-    model_name = CONFIG.get("model_name", "Hybrid Bi-GRU + FastText")
+    model_name = CONFIG.get("model_name", "Bi-GRU")
+    display_model = (
+        f"{model_name} ({KERAS_MODEL_NAME})"
+        if KERAS_MODEL_NAME and KERAS_MODEL_NAME.lower() not in model_name.lower()
+        else model_name
+    )
 
     raw_text = (text or "").strip()
     clean_text = preprocess_dan_normalisasi(raw_text)
@@ -529,7 +529,6 @@ def predict_text(text: str) -> dict:
             "oov_tokens": 0,
             "prediction": 0,
             "label": "Non-Ofensif",
-            "label_en": "Non-Offensive",
             "label_id": "Kalimat Sopan / Aman (Non-Ofensif)",
             "is_offensive": False,
             "probability": 0.0,
@@ -540,8 +539,9 @@ def predict_text(text: str) -> dict:
             "threshold_used": threshold_used,
             "threshold": threshold_used,
             "threshold_mode": threshold_mode,
-            "max_len": int(CONFIG.get("max_len", 64)),
+            "max_len": max_len,
             "model": model_name,
+            "keras_model_name": KERAS_MODEL_NAME,
             "risk_level": "Aman",
             "educational_tip": (
                 "Yuk, ketikkan kalimat atau komentar media sosial yang ingin kamu periksa terlebih dahulu!"
@@ -549,7 +549,7 @@ def predict_text(text: str) -> dict:
             "reflection_questions": [],
         }
 
-    # 1. Tokenizing & Padding (padding='post', truncating='post')
+    # 1. Tokenizing & Padding (maxlen=64, padding='post', truncating='post')
     sequences = tokenizer.texts_to_sequences([clean_text])
     token_ids = sequences[0] if sequences else []
     oov_token_str = getattr(tokenizer, "oov_token", "<OOV>")
@@ -568,12 +568,11 @@ def predict_text(text: str) -> dict:
     offensive_prob = float(np.ravel(raw_output)[0])
     non_offensive_prob = 1.0 - offensive_prob
 
-    # 3. Klasifikasi terhadap threshold_used (0.50 untuk >= 4 kata, 0.70 untuk < 4 kata)
+    # 3. Klasifikasi terhadap threshold_used dari config_dl.json
     is_offensive = bool(offensive_prob >= threshold_used)
     pred_class = 1 if is_offensive else 0
     label = "Ofensif" if is_offensive else "Non-Ofensif"
 
-    # Probabilitas dalam persen (2 desimal sesuai contoh panduan: 20.38)
     probability_pct = round(offensive_prob * 100, 2)
     non_offensive_pct = round(non_offensive_prob * 100, 2)
     raw_confidence = offensive_prob if is_offensive else non_offensive_prob
@@ -582,10 +581,10 @@ def predict_text(text: str) -> dict:
 
     # 4. Pesan Edukasi Etika Bermedia Sosial Komdigi
     if is_offensive:
-        if offensive_prob >= max(0.75, threshold_used + 0.15):
+        if offensive_prob >= max(0.78, threshold_used + 0.15):
             risk_level = "Tinggi"
             educational_tip = (
-                f"Hati-hati ya! Model {model_name} mendeteksi indikasi kuat ({probability_pct}%) "
+                f"Hati-hati ya! Model {display_model} mendeteksi indikasi kuat ({probability_pct}%) "
                 "bahwa kalimat ini mengandung unsur kasar atau merendahkan orang lain (Ofensif). "
                 "Yuk, ubah dengan kalimat yang lebih sopan sebelum dikirim ke media sosial!"
             )
@@ -608,7 +607,7 @@ def predict_text(text: str) -> dict:
     else:
         risk_level = "Aman"
         educational_tip = (
-            f"Hebat sekali! Model {model_name} menilai kalimatmu aman dan sopan (Non-Ofensif, "
+            f"Hebat sekali! Model {display_model} menilai kalimatmu aman dan sopan (Non-Ofensif, "
             f"probabilitas ofensif hanya {probability_pct}% di bawah ambang {int(threshold_used * 100)}%). "
             "Terus sebarkan komentar positif agar ruang digital Indonesia semakin ramah anak!"
         )
@@ -617,7 +616,7 @@ def predict_text(text: str) -> dict:
         ]
 
     return {
-        # Kunci standar sesuai Bab 6 panduan (Contoh Respons JSON)
+        # Kunci standar respons JSON
         "input": raw_text,
         "clean_text": clean_text,
         "prediction": pred_class,
@@ -625,7 +624,7 @@ def predict_text(text: str) -> dict:
         "probability": probability_pct,
         "threshold_used": threshold_used,
         "model": model_name,
-        # Kunci pelengkap untuk tampilan interaktif Frontend Komdigi
+        # Kunci pelengkap untuk Frontend Komdigi
         "text": raw_text,
         "word_count": word_count,
         "recognized_tokens": recognized_count,
@@ -642,20 +641,22 @@ def predict_text(text: str) -> dict:
         "non_offensive_probability": non_offensive_pct,
         "threshold": threshold_used,
         "threshold_mode": threshold_mode,
-        "threshold_normal": float(CONFIG.get("threshold_normal", 0.50)),
-        "threshold_short": float(CONFIG.get("threshold_short", 0.70)),
+        "threshold_normal": float(CONFIG.get("threshold_normal", 0.55)),
+        "threshold_short": float(CONFIG.get("threshold_short", 0.82)),
         "short_word_limit": int(CONFIG.get("short_word_limit", 4)),
-        "max_len": int(CONFIG.get("max_len", 64)),
+        "max_len": max_len,
+        "keras_model_name": KERAS_MODEL_NAME,
         "risk_level": risk_level,
         "educational_tip": educational_tip,
         "reflection_questions": reflection_questions,
         "model_breakdown": {
             "model_type": model_name,
+            "keras_model_name": KERAS_MODEL_NAME,
             "model_file": MODEL_PATH.name,
             "tokenizer_file": TOKENIZER_PATH.name,
             "kamus_alay_entries": len(SLANG_DICT),
             "max_words": int(CONFIG.get("max_words", 15000)),
-            "max_len": int(CONFIG.get("max_len", 64)),
+            "max_len": max_len,
             "threshold_used": threshold_used,
             "threshold_mode": threshold_mode,
             "probability": probability_pct,
@@ -666,30 +667,29 @@ def predict_text(text: str) -> dict:
 
 
 def get_model_metadata() -> dict:
-    """Mengambil informasi metadata model Hybrid Bi-GRU + FastText."""
+    """Mengambil informasi metadata model Hybrid_BiGRU_FastText & config_dl.json."""
     model, tokenizer = load_model()
     word_index = getattr(tokenizer, "word_index", {}) or {}
-    model_name = CONFIG.get("model_name", "Hybrid Bi-GRU + FastText")
+    model_name = CONFIG.get("model_name", "Bi-GRU")
+    keras_name = getattr(model, "name", KERAS_MODEL_NAME)
 
     return {
-        "algorithm": model_name,
+        "algorithm": f"{model_name} ({keras_name})",
         "model_name": model_name,
         "best_model": model_name,
-        "keras_model_name": getattr(model, "name", "Hybrid_Bi_GRU_FastText"),
+        "keras_model_name": keras_name,
         "model_file": MODEL_PATH.name,
         "tokenizer_file": TOKENIZER_PATH.name,
         "kamus_alay_entries": len(SLANG_DICT),
         "max_words": int(CONFIG.get("max_words", 15000)),
-        "max_len": int(CONFIG.get("max_len", 64)),
+        "max_len": int(DETECTED_MAX_LEN or CONFIG.get("max_len", 64)),
         "detected_input_len": int(DETECTED_MAX_LEN or CONFIG.get("max_len", 64)),
-        "threshold": float(CONFIG.get("threshold_normal", 0.50)),
-        "threshold_normal": float(CONFIG.get("threshold_normal", 0.50)),
-        "threshold_short": float(CONFIG.get("threshold_short", 0.70)),
+        "threshold": float(CONFIG.get("threshold_normal", 0.55)),
+        "threshold_normal": float(CONFIG.get("threshold_normal", 0.55)),
+        "threshold_short": float(CONFIG.get("threshold_short", 0.82)),
         "short_word_limit": int(CONFIG.get("short_word_limit", 4)),
         "vocabulary_size": len(word_index),
         "oov_token": getattr(tokenizer, "oov_token", "<OOV>"),
-        "test_accuracy": "88,39%",
-        "test_f1_score": "89,56%",
         "engine": BACKEND_ENGINE,
     }
 

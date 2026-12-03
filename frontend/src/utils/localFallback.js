@@ -54,7 +54,7 @@ export function fallbackPredictClient(text) {
 
   const tokens = clean ? clean.split(" ") : [];
   const wordCount = tokens.length;
-  const thresholdUsed = wordCount < 4 ? 0.7 : 0.5;
+  const thresholdUsed = wordCount < 4 ? 0.82 : 0.55;
   const thresholdMode =
     wordCount < 4 ? "Input Pendek (< 4 kata)" : "Kalimat Utuh (≥ 4 kata)";
 
@@ -103,7 +103,8 @@ export function fallbackPredictClient(text) {
     threshold: thresholdUsed,
     threshold_mode: thresholdMode,
     max_len: 64,
-    model: "Hybrid Bi-GRU + FastText",
+    model: "Bi-GRU",
+    keras_model_name: "Hybrid_BiGRU_FastText",
     risk_level: isOffensive ? "Tinggi" : "Aman",
     educational_tip: isOffensive
       ? "Hati-hati ya! Kalimat ini terindikasi mengandung kata kasar yang dapat melukai perasaan teman. Yuk, gunakan bahasa yang lebih santun saat bermedia sosial!"

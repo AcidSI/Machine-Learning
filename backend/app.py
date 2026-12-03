@@ -37,11 +37,11 @@ def health():
     metadata = get_model_metadata()
     return jsonify({
         "status": "ok",
-        "model": CONFIG.get("model_name", "Hybrid Bi-GRU + FastText"),
+        "model": CONFIG.get("model_name", "Bi-GRU"),
         "service": "Komdigi - Offensive Language Detector API",
         "framework": "Flask",
         "model_ready": MODEL is not None and TOKENIZER is not None,
-        "algorithm": metadata.get("algorithm", "Hybrid Bi-GRU + FastText"),
+        "algorithm": metadata.get("algorithm", "Bi-GRU (Hybrid_BiGRU_FastText)"),
         "model_metadata": metadata,
     })
 

@@ -28,20 +28,19 @@ const API_BASE = import.meta.env.VITE_API_URL || "http://127.0.0.1:5000";
 
 export default function App() {
   const [backendOnline, setBackendOnline] = useState(false);
-  const [algorithmName, setAlgorithmName] = useState("Hybrid Bi-GRU + FastText");
+  const [algorithmName, setAlgorithmName] = useState("Bi-GRU (Hybrid_BiGRU_FastText)");
   const [modelMeta, setModelMeta] = useState({
-    model_name: "Hybrid Bi-GRU + FastText",
-    best_model: "Hybrid Bi-GRU + FastText",
+    model_name: "Bi-GRU",
+    best_model: "Bi-GRU",
+    keras_model_name: "Hybrid_BiGRU_FastText",
     model_file: "model_gru_ofensif.keras",
     tokenizer_file: "tokenizer_ofensif.pkl",
     max_words: 15000,
     max_len: 64,
-    threshold: 0.5,
-    threshold_normal: 0.5,
-    threshold_short: 0.7,
+    threshold: 0.55,
+    threshold_normal: 0.55,
+    threshold_short: 0.82,
     short_word_limit: 4,
-    test_accuracy: "88,39%",
-    test_f1_score: "89,56%",
   });
 
   // State Deteksi Kalimat AI
@@ -61,8 +60,8 @@ export default function App() {
       if (healthRes.ok) {
         const json = await healthRes.json();
         setBackendOnline(true);
-        if (json.model || json.algorithm) {
-          setAlgorithmName(json.model || json.algorithm);
+        if (json.algorithm || json.model) {
+          setAlgorithmName(json.algorithm || json.model);
         }
         if (json.model_metadata) setModelMeta(json.model_metadata);
       } else {
@@ -518,12 +517,16 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Ringkasan Teknis Model Deep Learning GRU */}
+              {/* Ringkasan Teknis Model Deep Learning */}
               <div className="bg-white/80 rounded-2xl px-4 py-3.5 border border-slate-200/70 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-600">
                 <span className="font-bold text-slate-700 flex items-center gap-1.5">
                   <Cpu className="w-4 h-4 text-blue-600" />
                   Detail Prediksi Model Deep Learning (
-                  {modelMeta.best_model || "GRU"}):
+                  {modelMeta.model_name || "Bi-GRU"} —{" "}
+                  {result.keras_model_name ||
+                    modelMeta.keras_model_name ||
+                    "Hybrid_BiGRU_FastText"}
+                  ):
                 </span>
                 <div className="flex flex-wrap gap-3 sm:gap-4">
                   <span>
@@ -532,6 +535,10 @@ export default function App() {
                       {result.model_breakdown?.model_file ||
                         modelMeta.model_file}
                     </strong>
+                  </span>
+                  <span>
+                    Max Len:{" "}
+                    <strong>{result.max_len ?? modelMeta.max_len ?? 64}</strong>
                   </span>
                   <span>
                     Teks Bersih:{" "}
@@ -663,9 +670,10 @@ export default function App() {
           </div>
           <p className="text-blue-300">
             Sistem Deteksi Bahasa Ofensif Berbasis{" "}
-            {modelMeta.model_name || "Hybrid Bi-GRU + FastText"} (Uji Akurasi{" "}
-            {modelMeta.test_accuracy || "88,39%"} | F1-Score{" "}
-            {modelMeta.test_f1_score || "89,56%"})
+            {modelMeta.keras_model_name || "Hybrid_BiGRU_FastText"} (Max Len{" "}
+            {modelMeta.max_len || 64} | Threshold{" "}
+            {modelMeta.threshold_normal ?? 0.55} /{" "}
+            {modelMeta.threshold_short ?? 0.82})
           </p>
         </div>
       </footer>
